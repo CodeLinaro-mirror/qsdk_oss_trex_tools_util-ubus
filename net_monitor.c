@@ -42,6 +42,8 @@ SOFTWARE.
 
 #define BUFLEN 2048
 #define MSGLEN 1024
+#define MAX_IF_STATE 128	// Maximum number of interfaces whose NEWLINK state is cached.
+
 #define dbprintf(fmt, args...)      do { if(dbg_level) fprintf(stderr,"%s:%d: %s(): " fmt, __FILE__, __LINE__, __FUNCTION__, ##args); } while (0)
 
 #define t_assert(x) { \
@@ -50,6 +52,21 @@ SOFTWARE.
 int dbg_level = 0;
 /*Ctrl + C exit*/
 static volatile int Running = 1;
+
+
+/*
+ * NEWLINK state cache
+ *
+ * We use ifindex instead of ifname because ifindex is directly provided
+ * by struct ifinfomsg.
+ */
+struct if_state {
+	int valid;
+	int ifindex;
+	int link_up;
+};
+
+static struct if_state if_states[MAX_IF_STATE];
 
 void intHandler(int dummy) {
 	Running = 0;
@@ -63,7 +80,115 @@ void set_msg(char *str) {
 	strlcpy(trigger_msg, str, sizeof(trigger_msg));
 }
 
-/** 
+
+/*
+ * Check whether the NEWLINK state has changed.
+ *
+ * Return:
+ *	 1 : first NEWLINK or state changed
+ *	 0 : duplicate NEWLINK
+ */
+static int link_state_changed(int ifindex, int link_up)
+{
+	int i;
+	int free_slot = -1;
+
+	for (i = 0; i < MAX_IF_STATE; i++) {
+
+		if (if_states[i].valid) {
+
+			if (if_states[i].ifindex == ifindex) {
+
+				/*
+				 * Same interface and same state.
+				 * Treat it as duplicate NEWLINK.
+				 */
+				if (if_states[i].link_up == link_up) {
+					return 0;
+				}
+
+				/*
+				 * Interface state changed.
+				 */
+				dbprintf("Update state cache: "
+					"ifindex=%d %s -> %s\n",
+					ifindex,
+					if_states[i].link_up ? "up" : "down",
+					link_up ? "up" : "down");
+
+				if_states[i].link_up = link_up;
+
+				return 1;
+			}
+
+		} else if (free_slot < 0) {
+
+			/*
+			 * Remember first free slot.
+			 */
+			free_slot = i;
+		}
+	}
+
+	/*
+	 * First time seeing this interface.
+	 */
+	if (free_slot >= 0) {
+
+		if_states[free_slot].valid = 1;
+		if_states[free_slot].ifindex = ifindex;
+		if_states[free_slot].link_up = link_up;
+
+		dbprintf("Add state cache: "
+			"ifindex=%d link=%s slot=%d\n",
+			ifindex,
+			link_up ? "up" : "down",
+			free_slot);
+
+	} else {
+
+		/*
+		 * Cache full.
+		 *
+		 * Do not suppress the event because we cannot reliably
+		 * determine whether it is a duplicate.
+		 */
+		dbprintf("State cache full: ifindex=%d\n", ifindex);
+	}
+
+	return 1;
+}
+
+
+/*
+ * Remove interface state from cache.
+ *
+ * Called when RTM_DELLINK is received.
+ */
+static void clear_link_state(int ifindex)
+{
+	int i;
+
+	for (i = 0; i < MAX_IF_STATE; i++) {
+
+		if (if_states[i].valid &&
+			if_states[i].ifindex == ifindex) {
+
+			dbprintf("Clear state cache: "
+				"ifindex=%d slot=%d\n",
+				ifindex, i);
+
+			memset(&if_states[i], 0, sizeof(if_states[i]));
+
+			return;
+		}
+	}
+
+	dbprintf("State cache not found: ifindex=%d\n", ifindex);
+}
+
+
+/**
  * parser RTA to tb
  */
 void parse_rtattr(struct rtattr **tb, int max, struct rtattr *attr, int len) {
@@ -77,9 +202,13 @@ void parse_rtattr(struct rtattr **tb, int max, struct rtattr *attr, int len) {
 /**
  * display link status
  * Show message when network interface changed, example plug/unplug network, add/remove interface, enable/disable net ports
+ * Return:
+ *	 1 : call net_monitor_cb.sh
+ *	 0 : duplicate NEWLINK, do not call script
  */
-void print_ifinfomsg(struct nlmsghdr *nh) {
+int print_ifinfomsg(struct nlmsghdr *nh) {
 	int len;
+	int link_up;
 	struct rtattr *tb[IFLA_MAX + 1];
 	struct ifinfomsg *ifinfo;
 	char tmp_msg[MSGLEN];
@@ -88,11 +217,53 @@ void print_ifinfomsg(struct nlmsghdr *nh) {
 	len = nh->nlmsg_len - NLMSG_SPACE(sizeof(*ifinfo));
 	parse_rtattr(tb, IFLA_MAX, IFLA_RTA(ifinfo), len);
 
+	link_up = (ifinfo->ifi_flags & IFF_UP) ? 1 : 0;
+
+	/*
+	 * RTM_NEWLINK
+	 *
+	 * Trigger only when:
+	 *
+	 *   1. Interface is seen for the first time
+	 *   2. State changes from down -> up
+	 *   3. State changes from up -> down
+	 *
+	 * Ignore repeated NEWLINK with the same state.
+	 */
+	if (nh->nlmsg_type == RTM_NEWLINK) {
+
+		if (!link_state_changed(ifinfo->ifi_index, link_up)) {
+
+			dbprintf("Ignore duplicate NEWLINK: "
+					 "ifindex=%d ifname=%s link=%s\n",
+					 ifinfo->ifi_index,
+					 (tb[IFLA_IFNAME]) ?
+						 (char *)RTA_DATA(tb[IFLA_IFNAME]) : "",
+					 link_up ? "up" : "down");
+
+			return 0;
+		}
+	}
+
 	len = snprintf(tmp_msg, sizeof(tmp_msg), "type=%s ifname=%s link=%s",
 			(nh->nlmsg_type == RTM_NEWLINK) ? "NEWLINK" : "DELLINK",
 			(tb[IFLA_IFNAME]) ? (char*) RTA_DATA(tb[IFLA_IFNAME]) : "",
-			(ifinfo->ifi_flags & IFF_UP) ? "up" : "down");
+			link_up ? "up" : "down");
 	set_msg(tmp_msg);
+
+	/*
+	 * RTM_DELLINK
+	 *
+	 * Remove the old state from cache.
+	 * If Linux reuses this ifindex later, the new interface
+	 * will be treated as a new interface.
+	 */
+	if (nh->nlmsg_type == RTM_DELLINK) {
+
+		clear_link_state(ifinfo->ifi_index);
+	}
+
+	return 1;
 }
 
 /** 
@@ -166,8 +337,8 @@ void print_rtmsg(struct nlmsghdr *nh) {
 }
 #endif
 
-int main(int argc, char *argv[])  
-{  
+int main(int argc, char *argv[])
+{
 	int socket_fd;
 	int i, err = 0;
 	fd_set rd_set;
@@ -183,9 +354,9 @@ int main(int argc, char *argv[])
 	char cmd[1024], care_protocol=0;
 
 	if(dbg_str) {
-    		dbg_level = atoi(dbg_str);
-    		dbprintf("dbg_level=%d\n",dbg_level);
-    	}
+		dbg_level = atoi(dbg_str);
+		dbprintf("dbg_level=%d\n",dbg_level);
+	}
 
 	/* Handling parameters */
 	for (i = 1; i < argc; i++) {
@@ -210,82 +381,85 @@ int main(int argc, char *argv[])
 
 	signal(SIGINT, intHandler);
 
-    socket_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    t_assert(socket_fd > 0);  
-    t_assert(!setsockopt(socket_fd, SOL_SOCKET, SO_RCVBUF, &len, sizeof(len)));  
+	socket_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	t_assert(socket_fd > 0);
+	t_assert(!setsockopt(socket_fd, SOL_SOCKET, SO_RCVBUF, &len, sizeof(len)));
 
-    bzero(&sa, sizeof(sa));  
-    sa.nl_family = AF_NETLINK;  
-    //sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
-    if (care_protocol == 1) {	//IPv4 only
-	    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
-    } else if ( care_protocol == 2) {	//IPv6 only
-	    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV6_IFADDR;
-    } else {	//Both IPv4/IPv6
-	    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
-    }
+	bzero(&sa, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	//sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+	if (care_protocol == 1) {	//IPv4 only
+		sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
+	} else if ( care_protocol == 2) {	//IPv6 only
+		sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV6_IFADDR;
+	} else {	//Both IPv4/IPv6
+		sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+	}
 
-    t_assert(!bind(socket_fd, (struct sockaddr *) &sa, sizeof(sa)));  
-    timeout.tv_sec = 5;
-    timeout.tv_usec = 0;  
-    while (Running) {  
-        FD_ZERO(&rd_set);  
-        FD_SET(socket_fd, &rd_set);
-        select_r = select(socket_fd + 1, &rd_set, NULL, NULL, &timeout);
-        if (select_r < 0) {
-            perror("select");
-        } else if (select_r > 0) {
-            if (FD_ISSET(socket_fd, &rd_set)) {
-                if ((read_r = read(socket_fd, buff, sizeof(buff))) < 0 ) {
-			continue;
-		}
-                timeout.tv_sec = 1;
-        	timeout.tv_usec = 0;
-		for (nh = (struct nlmsghdr *) buff; NLMSG_OK(nh, read_r); nh = NLMSG_NEXT(nh, read_r)) {
-                    switch (nh->nlmsg_type) {
-                    default:
-                        /*other*/
-                	    dbprintf("nh->nlmsg_type(other) = %d\n", nh->nlmsg_type);
-                        break;  
-                    case NLMSG_DONE:
-                    case NLMSG_ERROR:
-                	    dbprintf("nh->nlmsg_type(done/error) = %d\n", nh->nlmsg_type);
-                        break;
-                    case RTM_NEWLINK:
-                    case RTM_DELLINK:
-                    	dbprintf("nh->nlmsg_type = %s\n", (nh->nlmsg_type==RTM_NEWLINK)?"NEWLINK":"DELLINK");
-                        print_ifinfomsg(nh);
+	t_assert(!bind(socket_fd, (struct sockaddr *) &sa, sizeof(sa)));
+	timeout.tv_sec = 5;
+	timeout.tv_usec = 0;
+	while (Running) {
+		FD_ZERO(&rd_set);
+		FD_SET(socket_fd, &rd_set);
+		select_r = select(socket_fd + 1, &rd_set, NULL, NULL, &timeout);
+		if (select_r < 0) {
+			perror("select");
+		} else if (select_r > 0) {
+			if (FD_ISSET(socket_fd, &rd_set)) {
+				if ((read_r = read(socket_fd, buff, sizeof(buff))) < 0 ) {
+					continue;
+				}
+				timeout.tv_sec = 1;
+				timeout.tv_usec = 0;
+				for (nh = (struct nlmsghdr *) buff; NLMSG_OK(nh, read_r); nh = NLMSG_NEXT(nh, read_r)) {
+					switch (nh->nlmsg_type) {
+						default:
+							/*other*/
+							dbprintf("nh->nlmsg_type(other) = %d\n", nh->nlmsg_type);
+							break;
+						case NLMSG_DONE:
+						case NLMSG_ERROR:
+							dbprintf("nh->nlmsg_type(done/error) = %d\n", nh->nlmsg_type);
+							break;
+						case RTM_NEWLINK:
+						case RTM_DELLINK:
+							dbprintf("nh->nlmsg_type = %s\n", (nh->nlmsg_type==RTM_NEWLINK)?"NEWLINK":"DELLINK");
+							/*
+							 * print_ifinfomsg() returns 0 when
+							 * this is a duplicate NEWLINK.
+							 */
+							if (print_ifinfomsg(nh)) {
+								snprintf(cmd,sizeof(cmd),"%s %s",trigger_msg,script_path);
+								dbprintf("cmd: %s\n",cmd);
+								system(cmd);
+							}
+							break;
+						case RTM_NEWADDR:
+						case RTM_DELADDR:
+							dbprintf("nh->nlmsg_type = %s\n", (nh->nlmsg_type==RTM_NEWADDR)?"NEWADDR":"DELADDR");
+							print_ifaddrmsg(nh);
 
-			snprintf(cmd,sizeof(cmd),"%s %s",trigger_msg,script_path);
-			dbprintf("cmd: %s\n",cmd);
-			system(cmd);
-                        break;
-                    case RTM_NEWADDR:
-                    case RTM_DELADDR:
-                    	dbprintf("nh->nlmsg_type = %s\n", (nh->nlmsg_type==RTM_NEWADDR)?"NEWADDR":"DELADDR");
-                        print_ifaddrmsg(nh);
-
-			snprintf(cmd,sizeof(cmd),"%s %s",trigger_msg,script_path);
-			dbprintf("cmd: %s\n",cmd);
-			system(cmd);
-                        break;
+							snprintf(cmd,sizeof(cmd),"%s %s",trigger_msg,script_path);
+							dbprintf("cmd: %s\n",cmd);
+							system(cmd);
+							break;
 #if 0
-                    case RTM_NEWROUTE:
-                    case RTM_DELROUTE:
-                        print_rtmsg(nh);
-                        break;
+						case RTM_NEWROUTE:
+						case RTM_DELROUTE:
+							print_rtmsg(nh);
+							break;
 #endif
-                    }	//end switch
-  
-                }	//end for
-            }
-        }
-    }
-    close(socket_fd);  
-  
-error:  
-    if (err < 0) {  
-        printf("Error at line %d\nErrno=%d\n", -err, errno);  
-    }  
-    return err;  
-} 
+					}	//end switch
+				}	//end for
+			}
+		}
+	}
+	close(socket_fd);
+
+error:
+	if (err < 0) {
+		printf("Error at line %d\nErrno=%d\n", -err, errno);
+	}
+	return err;
+}
