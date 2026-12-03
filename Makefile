@@ -14,9 +14,11 @@ endif
 
 #%.o : %.c
 #	$(CC) -c $(CFLAGS) $(CPPFLAGS) $< -o $@
-
+ifeq ($(RDK_NET_MONITOR),yes)
+all: net_monitor
+else
 all: util_uci util_ubus_event net_monitor
-
+endif
 util_uci: util_ubus.o util_uci.o
 	$(CC) $(CFLAGS) -o util_uci util_ubus.o util_uci.o $(LIB)
 
@@ -25,10 +27,14 @@ util_ubus_event: util_ubus_event.o
 	
 net_monitor: net_monitor.o
 	$(CC) $(CFLAGS) -o net_monitor net_monitor.o $(LIB)
-		
+
+ifeq ($(RDK_NET_MONITOR),yes)
+clean:
+	@rm -f net_monitor *.o 2>/dev/null
+else		
 clean:
 	@rm -f util_uci util_ubus_event ubus_even_list net_monitor *.o 2>/dev/null
-
+endif
 dist: all
 	echo "scp util_uci"
 	scp util_uci root@172.20.0.200:/root/util_uci_arm
